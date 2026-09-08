@@ -1,154 +1,291 @@
-# Workflows
+# Workflows: triggers, steps, hooks
 
-Any action can be a single run or a **`steps:`** list — an ordered workflow where each
-step dispatches its own agent or command, can produce structured **output**, and can
-gate on an **`if:`** condition over an earlier step's output. This is how you plan
-with a cheap model, then act with a stronger one, and branch on what the plan found —
-`issue_matched`, or any other kind, can carry a workflow in place of a single action.
+A trigger is four keys: `on:` (what fires it), `filters:` (whether it fires —
+keys from the event's schema, all AND-ed), `steps:` (the workflow), and
+`hooks:` (lifecycle actions). Plus optional `group:` ([[Grouping]]),
+`policy:` ([[Policy]]), `name:` (a variant label for dedup state; required
+for `conductor run`), and `enabled:`.
 
-## Steps
-
-```yaml
-issue_matched:
-  labels_any: ["Ready"]
-  steps:
-    - id: evaluate                       # cheap model assesses the issue
-      type: agent
-      agent: planner
-      checkout: none                     # assessing only — no branch/worktree
-      output_schema:                     # agent returns JSON matching this
-        type: object
-        properties: { has_context: { type: boolean }, summary: { type: string } }
-      prompt: "Is there enough detail to implement {{.repo}}#{{.issue}}? Return has_context + summary."
-    - id: work                           # only if there's enough context
-      if: "steps.evaluate.outputs.has_context == true"
-      type: agent
-      agent: fixer
-      checkout: branch-off
-      prompt: "Implement {{.repo}}#{{.issue}} — {{.steps.evaluate.outputs.summary}}. Open a draft PR."
-    - id: ask                            # otherwise, ask the reporter
-      if: "steps.evaluate.outputs.has_context == false"
-      type: command
-      command: ["gh","issue","comment","{{.repo}}#{{.issue}}","--body","Please add repro/scope."]
-      env: { GH_TOKEN: "{{.gh_token}}" }
-```
-
-Each step is a full action: `type: agent` (an `agents:` profile + `prompt`) or
-`type: command` (an argv + `env`). `id` defaults to `step1`, `step2`, … if omitted,
-but naming a step is required to reference its output from a later one.
-
-| Field | Meaning |
-| --- | --- |
-| `id` | Step identifier; referenced as `steps.<id>.outputs.*` and `{{.steps.<id>.outputs.<key>}}`. |
-| `if` | A gate expression evaluated against earlier steps' outputs; a false step is skipped, not failed. |
-| `output_schema` | JSON schema an agent step's reply must match; the parsed object becomes that step's `outputs`. |
-| `background` | Hands the step off to you as a live, interactive review instead of running it unattended. |
-| `handoff` | Names a `handoffs:` entry for a `background: true` step (see [[Hand-offs]]). |
-| `retry` | Re-runs the step on an interval while its output matches a regex (see below). |
-
-**Outputs.** An agent step declares `output_schema` and must emit a JSON object
-matching it; a command step's stdout is parsed as JSON automatically, or exposed
-as `.text` if it isn't valid JSON. Either way, later steps read it via
-`{{ .steps.<id>.outputs.<key> }}` in a prompt/command, and `if:` reads it as
-`steps.<id>.outputs.<key>`.
-
-**Conditions (`if:`).** Dotted paths into earlier outputs; `==`/`!=` against literals
-(`true`, `"question"`, `7`); numeric ordering `>`/`<`/`>=`/`<=` (e.g.
-`steps.evaluate.outputs.score >= 8` for a scoring step); truthiness (`x`/`!x`); and
-`&&`/`||` to combine conditions.
-
-Steps run **in order and fail-fast** — a failing step stops the workflow rather than
-continuing past it — and the whole workflow runs off the main event loop, so a
-long-running step doesn't block other triggers from being processed.
-
-## `background: true` — hand-off steps
-
-A step flagged `background: true` hands off a **live agent for you to drive and
-close** — a manual review point in an otherwise automated workflow:
+`on:` takes one `<connector>.<event>`, the built-in `manual` source
+(`conductor run <name>` fires it on demand), or a **list** of sources fanning
+into the same steps — each item a bare `conn.event` or a one-key map
+`conn.event: { filters, policy, hooks }` scoped to that source. See
+[[Configuration]] for the list grammar and merge semantics.
 
 ```yaml
-steps:
-  - id: draft
-    type: agent
-    agent: fixer
-    checkout: branch-off
-    prompt: "Draft a fix for {{.repo}}#{{.issue}}."
-  - id: review
-    background: true
-    handoff: page               # a named handoffs: entry — see Hand-offs
-    type: agent
-    agent: fixer
-    prompt: "Present the draft for review."
+triggers:
+  - on: gh.merge_conflict
+    steps:
+      - { id: fix, type: agent, agent: fixer, prompt: "Resolve the conflict on {{.repo}}#{{.pr}}." }
+    hooks:
+      - { at: start, uses: slack-ops.post, options: { text: "on it: {{.repo}}#{{.pr}}" } }
+      - { at: done,  uses: slack-ops.post, options: { text: "resolved {{.repo}}#{{.pr}}" } }
+      - { at: fail,  uses: slack-ops.post, options: { text: "failed: {{.error}}" } }
 ```
 
-The reaper never archives a hand-off step's agent. It also never shares the auto
-scratch workspace used by non-interactive `checkout: none` steps (like an assess/
-triage step): with a PR/repo it gets its own PR-centric branch worktree even if
-`checkout: none` was set on it; otherwise its own dedicated workspace. By default
-the review is driven in paseo itself; configuring `handoffs:` routes it over a
-portable web/Slack/Discord channel instead — useful when the step's agent isn't on
-paseo. See [[Hand-offs]] and [[Controllers]].
+## Step forms
 
-## `retry:` — retry while deferred
+A step is one of six forms (all share `id` and `if`):
 
-A foreground step can re-run itself while a command's output signals "not ready
-yet", instead of either failing or blocking indefinitely:
+- `type: agent` — run an agent profile: `agent`, `prompt`, `checkout`,
+  `output_schema`, `background` (+ `handoff`, see [[Hand-offs]]),
+  `rerequest_review`, `workdir`, `env`, and an optional `gate:` on the
+  agent's proposed change ([[Gates]]). A foreground agent step with a local
+  worktree also outputs its proposed `diff` and `workdir` ([[Runs]]).
+- `type: command` — a host command (POSIX sh semantics; argv list). With
+  `host:` it runs over SSH and outputs `{stdout, stderr, exit_code}`.
+- `run:` — an inline code step ([[Code-Steps]]).
+- `uses: <conn>.<verb>` — a service verb ([[Verbs]]). This includes the
+  always-on data, memory, and artifact verbs: `kv.*`/`sql.*` over `stores:`,
+  `memory.*` over the `memory:` section ([[Memory]]), and `blob.*`
+  ([[Binary-Data]]).
+- `workflow: <name>` — a reusable workflow call (below).
+- `team:` — one task split across a planner, parallel workers in isolated
+  worktrees, an optional critic, and a reconciler ([[Teams]]).
+
+Agent steps have two extra memory hooks (when a `memory:` section is
+configured): a `remember:` block in the agent's final output persists
+post-run with the run's provenance (the output contract), and an opted-in
+profile (`memory: true`) gets the scoped memories injected into its prompt —
+see [[Memory]].
+
+An agent step whose profile carries a `session:` block participates in
+**session affinity**: events rendering the same key reach one live agent as
+follow-up prompts instead of fresh spawns, across every trigger using that
+agent — see [[Agents]]. A follow-up returns `{ agent_id, ... }` like any
+agent step; on paseo its output is empty (the prompt is queued to the live
+agent), so steps that read the agent's structured output should not assume a
+keyed session.
+
+## Context and scope
+
+Templates and `if:` conditions address:
+
+- **Trigger context** — the event's published facts (`{{.repo}}`,
+  `{{.comment_body}}`, `{{.slack.channel}}` — see `conductor schema <conn>`).
+- **Step outputs** — `{{.<stepid>.<field>}}` from any PRIOR step (the legacy
+  `{{.steps.<id>.outputs.<field>}}` spelling also resolves).
+- **Secrets** — `${ENV}` values and vault reads: `{{ vault "house" "gh" }}`
+  or `{{.vaults.house.gh}}` (tainted, redacted — see [[Secrets]]; the legacy
+  `{{.secrets.<name>}}` block was retired and auto-migrates).
+- **The batch** — `{{.group.*}}` when the trigger groups.
+
+Scope is positional: a step sees the trigger context plus every prior step's
+outputs. Hooks see the same, scoped to when they fire — `at: start` the
+trigger context only; `at: done` everything; `at: fail` everything completed
+plus `{{.error}}` and `{{.failed_step}}`. A step-level hook is scoped to its
+step (its `at: done` adds that step's own output). `conductor validate`
+resolves every reference against the scope at its position — a start hook
+reading a step output fails at load, not at 3am.
+
+`if:` uses the pinned expression set (comparison, `&&`/`||`/`!`,
+`contains()`, `exists()`, `default(x, fallback)`, `coalesce(a, b, …)`), with
+paths written bare or as `{{.path}}`. `default`/`coalesce` yield the first
+present, non-empty argument (nil and `""` are empty; `0` and `false` are real
+values) and work bare or as a comparison's left side:
+`default(sev, "low") == "high"`. Templates get the same two as functions —
+`{{.sev | default "low"}}`, `{{coalesce .a .b "z"}}`.
+
+## Hooks
+
+`hooks:` entries are verb action units `{at, uses, options, if, id}` at
+`start` (on match, before steps, synchronous), `done` (steps succeeded), or
+`fail` (steps failed); multiple per phase run in order. **Hooks nest on steps
+too** — the same unit under a step's own `hooks:` fires around that step, so
+a step can announce itself, post its result the moment it finishes, or handle
+its own failure. A failing step fires its own `at: fail` hooks, then (unless
+it sets `continue_on_error`) the workflow's. Hook verbs are best-effort:
+logged and audited, never fatal.
+
+## Control flow
+
+- `if:` — skip the step when false (skips are audited).
+- `for_each: <ref>` — run the step once per element; `{{.item}}` and
+  `{{.index}}` in scope; `parallel: true` fans iterations out concurrently
+  (bounded). At runtime the collected outputs land under `{{.<id>.items}}` /
+  `{{.<id>.count}}` (on a for_each **verb** step, `validate` checks later
+  references against the verb's own output schema — read the source list
+  instead; see [[Examples]]).
+- `parallel: [ [steps…], [steps…] ]` — concurrent branches, joined before the
+  next step; branch step outputs merge into the parent scope (ids must not
+  collide).
+- `retry: { max, backoff }` — re-run on error; `retry: {
+  while_output_matches, interval, timeout }` — re-run while the output still
+  says "not ready" (the legacy defer-retry).
+- `timeout:` — bound the step.
+- `continue_on_error: true` — record `{error, failed: true}` as the step's
+  outputs and keep going.
+
+## Failure and resume
+
+A step error stops the workflow (fail hooks fire, the failure is audited with
+the step named, `report` shows where it stopped). Runs checkpoint each
+completed top-level step in `runs.json`: a daemon restart resumes AFTER the
+last completed step, so a `slack.post` that already ran never re-fires; the
+interrupted step re-runs (at-least-once).
+
+A trigger (or a reusable workflow) may also set a default `gate:` for every
+agent step it contains — the step's own `gate:` wins ([[Gates]]).
+
+## Reusable workflows
+
+`workflows:` holds named, parameterized step lists:
 
 ```yaml
-retry:
-  while_output_matches: "status: retry"   # regexp against the step's captured output
-  interval: 2m                            # poll cadence (default 1m)
-  timeout: 30m                            # give up (not fail) after this (default 15m)
+workflows:
+  assess-and-post:
+    inputs:
+      repo:    { type: string,  required: true }
+      pr:      { type: integer, required: true }
+      channel: { type: string,  default: "#reviews" }
+    outputs:
+      decision: "{{.triage.decision}}"
+    steps:
+      - { id: triage, type: agent, agent: planner, checkout: none,
+          output_schema: { type: object, required: [decision], properties: { decision: { enum: [auto, manual] } } },
+          prompt: "Assess {{.inputs.repo}}#{{.inputs.pr}}." }
+      - { id: ping, if: "{{.triage.decision}} == manual",
+          uses: slack-ops.post, options: { channel: "{{.inputs.channel}}", text: "needs a human" } }
+
+triggers:
+  - on: gh.review_requested
+    steps:
+      - { id: a, workflow: assess-and-post, with: { repo: "{{.repo}}", pr: "{{.pr}}" } }
+      - { id: auto, if: "{{.a.decision}} == auto", uses: gh.submit_review, options: { … } }
 ```
 
-This only applies to a step run in the foreground as part of a workflow (not a
-fire-and-forget top-level dispatch). On timeout the workflow moves on rather than
-erroring — the periodic sweep is the backstop for anything still unresolved.
+Inside, inputs read as `{{.inputs.<name>}}`; the workflow also sees the
+trigger context and its own steps — but NOT the caller's other step outputs
+(pass those via `with:`). The caller reads declared `outputs:` off the call
+step's id. A workflow may call another workflow; `validate` rejects cycles,
+unknown/missing inputs, type mismatches, and outputs referencing steps that
+do not exist.
 
-## Named action variants
+A workflow may carry a `description:` — with its declared inputs/outputs it
+is self-describing (`conductor schema`, `workflow.list`, and a choosing
+agent all read it). `workflow:` may also be a **templated name**
+(`workflow: "{{.pick}}"`) resolved at runtime against the workflow set
+(config + saved): the static checks don't apply to a dynamic name, so it's
+guarded by a runtime depth cap (8) and a clear unknown-name error naming the
+set.
 
-Any kind's action can also be a **single mapping** (the common case) or a **list of
-named variants** — same repo, same kind, different routes. Every variant is
-evaluated independently on a matching event, and each one that applies dispatches
-its own agent with its own dedup/attempt state, keyed `kind#name`:
+## Agent-driven workflows
+
+An agent can *program* conductor (#36 §11): given a goal it emits a plan of
+ordinary steps, conductor runs them deterministically (no further tokens on
+the happy path), and the agent re-engages only on failures or to promote a
+recurring pattern. Everything below runs under
+[[Policy]]'s `agent_authored` block — **no block, no plans**.
+
+**Plan (emit), two ways.** Every runtime can end its output with a `plan:`
+block — a fenced ` ```plan ` YAML step list, or a `plan:` key in a JSON
+(`output_schema`) output. Conductor validates it against the connector
+schemas, admits it through the guard, and runs it in a child scope that has
+NO named secrets or preloaded vault values. Runtimes with live tools (ACP)
+additionally get `run_step` — author and run ONE step mid-run, same guard —
+and `workflow_list`, over the same conductor MCP server the memory tools
+ride (see [[Memory]]); paseo and remote sessions use the output contract.
+
+**Choose (don't always author).** `workflow.list` is the catalog: every
+config + saved workflow's name, description, inputs, and health.
+`workflow.run { name, with, reason }` runs the pick — the rationale is
+audited (`workflow_choice`) — and `workflow.run { steps }` runs an inline
+plan under the full guard. Memory (§9) informs the pick; repetition
+collapses to recognize → pick → run.
 
 ```yaml
-actions:
-  merge_conflict: { type: agent, agent: opus }     # single, unnamed — unchanged
-
-  issue_matched:                                    # a list → named variants
-    - name: backend
-      agent: backend-fixer
-      labels_all: [Ready, backend]
-    - name: frontend
-      agent: frontend-fixer
-      labels_all: [Ready, frontend]
+# Recognize → pick → run: the agent consults the catalog and runs the fit.
+triggers:
+  - on: gh.issue_matched
+    steps:
+      - id: triage
+        type: agent
+        agent: planner
+        prompt: |
+          Goal: handle "{{.title}}". Consult the workflow catalog and prior
+          memory; if a workflow fits, run it and say why. Only author fresh
+          steps for genuine novelty. Reply with a ```plan block, e.g.
+          - uses: workflow.run
+            options: { name: assess-and-post, with: { repo: "{{.repo}}", pr: "{{.pr}}" }, reason: "..." }
 ```
 
-The variant name also appears as a `variant=<name>` label on the dispatched agent and
-in the logs. An unnamed single action keeps the bare `kind` key — nothing changes for
-existing configs.
+**Resume.** An agent-step plan checkpoints its committed progress in
+conductor's own state (`plans.json`): a daemon crash or auto-update mid-plan
+resumes AFTER the last committed step — the agent is not re-dispatched and
+committed side effects never re-run (the restored plan is re-guarded under
+the current policy; vault-read outputs re-resolve rather than persist). The
+`workflow.run { steps }` and live `run_step` surfaces stay at-least-once,
+as do nested workflow calls and parallel branches.
 
-## Behavior
+**Supervise.** A failing plan step routes back to the authoring agent's
+**session (§10)** as a follow-up with STRUCTURED context — the failed step,
+the error, executed steps and their outputs, the remaining steps. The agent
+replies with a revised plan; conductor re-validates, re-guards (the classes
+the run's original approval granted stay usable; NEW approval-gated work
+rejects), splices it in, and **resumes from the failed step** — committed
+side-effecting steps never re-run. After
+`max_revisions` rounds the run compensates and escalates `needs_input`. A
+step marked `escalate_to: agent` checks in on success too. Supervision
+needs the authoring agent to keep sessions (`session:` on its profile);
+without one, failures go straight to compensate + escalate.
 
-- **Resumable workflows.** Progress (completed steps and their outputs) is persisted
-  to `runs.json` after each step. If conductor restarts or crashes mid-flight, it
-  resumes on startup: completed steps are not re-run, and the one step that was in
-  progress re-runs (at-least-once). Any GitHub App token a step needs is re-minted on
-  resume — it is never persisted.
-- **One worker per PR.** When feedback arrives for a PR that already has a live
-  conductor agent — a burst of comments, or a change request landing mid-fix — the
-  new work is handed to that agent (`paseo send`) so it drains a queue, instead of a
-  duplicate agent spawning or the feedback being dropped. Sweep re-derivations skip
-  entirely while an agent is already live for that PR; only fresh webhook events
-  queue onto it.
-- A `background: true` step's PR/session binding is persisted by the session broker,
-  so an interactive hand-off survives a conductor restart — the next follow-up
-  re-attaches to the same session by id instead of orphaning the old one.
-- An agent parked on a `background: true` step that needs you isn't reaped even if
-  its profile sets `archive_when_done: true` — the reaper skips agents blocked on a
-  permission or holding a `.paseo-hold` marker.
+**Compensate.** A plan step may declare `compensate:` (a nested step — its
+undo). On terminal failure the committed steps' compensations run in
+REVERSE order, best-effort, audited (`plan_compensate`).
 
-See [[Configuration]] for the full `Action` field reference shared by every kind,
-[[Integration-GitHub]] for `issue_matched`'s payload filters and gates, and
-[[Examples]] for complete workflow configs.
+**Promote.** `workflow.save { name, description, steps }` persists a
+durable, versioned reusable workflow with provenance — a catalog candidate
+for Choose next time. Trust is earned: a saved (or newly revised) workflow
+is UNREVIEWED — it dry-runs freely but refuses a real run until `conductor
+workflows review <name>` (or `trust: full`). Conductor tracks each saved
+workflow's success rate; a rotting one (≥3 runs, <50% success) is flagged
+and deprioritized in the catalog. `conductor workflows ls` shows it all.
+
+```yaml
+# Plan → recover → promote: fix now, and keep the pattern.
+triggers:
+  - on: gh.failing_checks
+    steps:
+      - id: fixer
+        type: agent
+        agent: planner              # session: on the profile → supervised revisions
+        prompt: |
+          CI failed on {{.repo}}#{{.pr}}. Emit a ```plan that diagnoses and
+          fixes it (allowed verbs only; compensate: where a step has an undo).
+          If this pattern recurs, also include a workflow.save step promoting
+          it — future runs will pick it from the catalog with zero planning.
+```
+
+**Audit & honesty.** Every plan run is audited: the admission gate
+(`allow`/`approve`/`trust`), rejections with reasons, per-step outcomes,
+revisions, compensations, the choice rationale — and the
+**deterministic-vs-hybrid** classification (a plan with no sub-agent steps
+is truly token-free; one with them is hybrid, with its sub-agent count and
+approximate token spend bounded by `limits.tokens`).
+
+## File-based references
+
+A `workflow:` resolves three ways; all are checked at load:
+
+```yaml
+- { workflow: review-flow }                                     # by name — defined inline or in any imported file
+- { workflow: review-flow, import: ./workflows/review.yaml }    # name + the file it lives in (no section import needed)
+- { workflow: ./workflows/review.yaml }                         # a bare file path, when the file defines ONE workflow
+```
+
+A referenced file holds a `workflows:` block or bare name→definition
+entries; relative paths resolve against the config file's directory. The
+bare-path form errors on a multi-workflow file (name one with `workflow:` +
+`import:`). A workflow can also keep its name in the config with its body in
+its own file — `workflows: { review-flow: { import: ./workflows/review.yaml } }`
+— and section-level splitting (`workflows: { imports: [...] }`) is
+[[Configuration]].
+
+Steps can also act on conductor itself — `uses: conductor.update / pause /
+resume / restart / reload / run` (and `gh.sweep`) — and react to it:
+triggers on the `conductor.*` lifecycle events replace the old notify:
+block. Hooks nest on those steps like any other, so a gated self-update
+runs drain → update (announced at start/fail) → smoke-test; see
+[[Configuration]] and [[Notifications]].
+
+Related: [[Connectors]] · [[Verbs]] · [[Code-Steps]] · [[Grouping]] · [[Hand-offs]]

@@ -1,80 +1,138 @@
 # conductor
 
-conductor is an event-driven orchestrator that sits next to your local [Paseo](https://github.com/NodeSpy/paseo)
-daemon (or another agent runtime) and turns external events — a GitHub webhook, a
-cron tick, a Sentry alert, a PagerDuty page, an RSS item, a Slack mention, an
-arbitrary JSON POST — into agent runs. It decides whether an event is worth
-acting on, resolves what to run and with which identity, dispatches it, and
-tracks the result so the same event doesn't get re-dispatched.
+Event-driven agent orchestration for your Paseo daemon: connect to services
+once, declare where agents run, and wire events to work — agents, commands,
+inline code, and any connector's verbs, crossing service boundaries freely.
 
-## Mental model
+```yaml
+connectors:
+  gh:        { type: github, app: {…}, me: { logins: [your-login] }, repos: ["your-org/*"] }
+  slack-ops: { type: slack, app_token: ${SLACK_APP_TOKEN}, bot_token: ${SLACK_BOT_TOKEN} }
 
-```
-event  →  decide  →  run agents as you
-```
+runtimes:
+  paseo: { type: paseo, default: true }
 
-- **Event**: an `integrations:` entry receives something (a GitHub webhook over
-  a GitHub App, a cron schedule firing, a Sentry/PagerDuty webhook, an RSS poll,
-  a Slack Socket Mode message, a generic `webhook` POST) and normalizes it into
-  a `core.Trigger` — a `Kind`, a `Target` (repo/PR/issue or a synthetic
-  non-clonable target), a `Dedup` signature, and a `Context` map of template
-  variables.
-- **Decide**: the engine matches the trigger against `rules:`/`defaults:`
-  (most-specific repo wins), checks applicability filters (labels, authors,
-  reviewer, exclude, gates), checks the kill switch/pause/pause-label, checks
-  dedup + attempt/backoff state, and enforces one live agent per PR/issue.
-- **Run agents as you**: a matching, un-gated trigger dispatches an `agent` or
-  `command` action (or a multi-step workflow) through a [[Controllers|controller]]
-  — by default the local `paseo` daemon — using your git identity and your
-  `gh`/App tokens as configured, so commits, pushes, and PR comments are
-  attributed to you, not a bot.
+agents:
+  fixer: { provider: claude, workspace: worktree }
 
-Everything downstream of "decide" is the same regardless of which integration
-produced the trigger: the same `Action` shape (`type: agent` \| `type:
-command`, `prompt`/`command`, `checkout`, `env`, `steps`) is dispatched by
-every integration, tracked in the same on-disk state/audit files, and subject
-to the same global `control:` kill switch.
-
-## Quick start
-
-```
-curl -fsSL https://raw.githubusercontent.com/NodeSpy/conductor/main/scripts/install-release.sh | bash
-conductor validate --config ~/.config/conductor/config.yaml   # edit config.yaml + conductor.env first
-conductor service install
-journalctl --user -u conductor -f     # or: tail -f ~/Library/Logs/conductor.log
+triggers:
+  - on: gh.merge_conflict
+    steps:
+      - { id: fix, type: agent, agent: fixer, prompt: "Resolve the conflict on {{.repo}}#{{.pr}}." }
+    hooks:
+      - { at: done, uses: slack-ops.post, options: { text: "resolved {{.repo}}#{{.pr}}" } }
 ```
 
-See [[Installation]] for the full walkthrough and [[GitHub-App-Setup]] for wiring
-the primary integration.
+## What sets it apart
 
-## Wiki map
+Most workflow tools wire events to API calls. conductor's steps run **autonomous
+coding agents** — they check out a repo, edit in a worktree, run commands, and open
+a PR — and the platform is built to direct and contain that:
 
-**Getting started**
-- [[Home]] — this page
-- [[Installation]] — install script, source build, the service, updates
-- [[Configuration]] — config file layout, `imports:`, the shared `Action` shape, `control:`, `store:`, `update:`
-- [[GitHub-App-Setup]] — registering the GitHub App: permissions, events, keys, smee
-- [[Commands]] — the `conductor` CLI: run, validate, replay, sweep, status, report, pause/resume, force, update
+- **Agent-authored workflows** — an agent can plan a multi-step workflow at runtime
+  and run it under guardrails: an allow-list of the steps, connectors, and secrets it
+  may touch, so the plan can't reach past what you granted ([[Workflows]]).
+- **Quality gates on agent output** — tests, lint, or a critic agent must pass before
+  a proposed change lands; a failure loops back a revise ([[Gates]]).
+- **Governance for autonomous work** — cost/token budgets ([[Cost-Accounting]]),
+  OS-enforced isolation with an egress allow-list ([[Isolation]]), and a secret broker
+  so agents act *through* conductor without seeing raw secret values ([[Agent-Skill]]).
+- **Multi-agent teams** ([[Teams]]), scoped **memory** across runs ([[Memory]]), and an
+  **outcome-learning** loop ([[Outcomes]]).
 
-**Integrations**
-- [[Integration-GitHub]] — every GitHub kind: triggers, config, sweep/recovery, identity, pause_label
-- [[Integration-Cron]] — schedule-driven commands/agents
-- [[Integration-Webhook]] — generic JSON-POST → trigger, no bespoke Go
-- [[Integration-Sentry]] — Sentry issue/error alerts → triage agent
-- [[Integration-RSS]] — feed polling → impact-assessment agent
-- [[Integration-Slack]] — Socket Mode control plane (mention/react/slash)
-- [[Integration-PagerDuty]] — incident webhooks → triage agent
+Another orchestrator (n8n and the like) can also call conductor's authenticated
+`/invoke` API for the agent work it does ([[Callable-Service]]).
 
-**Runtimes**
-- [[Controllers]] — how conductor runs an agent: paseo, ACP, opencode, agent-deck, raw CLI
-- [[Agents]] — named `agents:` profiles: provider/model/mode, workspace, controller, guidance
+## The model
 
-**Human-in-the-loop**
-- [[Hand-offs]] — `handoffs:` channels: web link (with tunnels), Slack, Discord
-- [[Notifications]] — the six `notify:` sinks, events, digest
+- **[[Connectors]]** — external services, each with events (`on:`) and verbs
+  (`uses:`), self-describing schemas, and per-connector policy. Anything
+  without a built-in type is a `rest` / `graphql` connector declared in
+  config.
+- **[[Runtimes]] + [[Agents]]** — where agents run and who they are; an
+  agent profile's `session:` binds one live agent per key ([[Agents]]).
+- **[[Workflows]]** — the trigger grammar: `on` / `filters` / `steps` /
+  `hooks`, position-scoped context, control flow, reusable workflows, and
+  agent-authored plans.
+- **[[Verbs]]** — the shared action unit, option merging, `as:` identity,
+  and request-response `ask` ([[Hand-offs]]).
+- **[[Code-Steps]]** — sandboxed in-process engines (`js`, `go-embed`,
+  `risor`, `lua`) and host interpreters; **[[Hosts]]** for SSH remote
+  execution.
+- **Stores & [[Memory]]** — named `stores:` (KV + SQL) behind the always-on
+  `kv.*` / `sql.*` verbs ([[Configuration]]), and shared agent memory with
+  provenance and scope.
+- **[[Grouping]]** — debounce batching, one run per key.
+- **[[Policy]]** — quiet hours, concurrency, ignores, rate limits, pause
+  labels, `reply_to_bots`, and the `agent_authored` guardrails; global /
+  connector / trigger, most specific wins.
+- **[[Secrets]]** — `${ENV}` as the baseline plus named `vaults:`
+  (conductor / onepassword / pass / file / hashicorp), one
+  `{{ vault … }}` reference syntax, tainting/redaction, and the
+  non-interactive unlock model. **[[Agent-Skill]]** — how a dispatched agent
+  reaches back into conductor (verb tools + the secret broker), gated per
+  profile.
+- **[[Gates]]** — quality gates on agent output: checks against the
+  proposed change, a bounded revise loop, escalation. **[[Teams]]** — one
+  task split across planner / parallel workers / critic / reconciler.
+- **[[Outcomes]]** — merged / reverted / approved / rejected captured per
+  agent action and fed back into memory, workflow health, and guidance;
+  **[[Cost-Accounting]]** — per-run token/$ usage and hard budget caps.
+- **[[Runs]]** — full execution history, `conductor watch` live streaming,
+  proposed-diff preview, and retry-from-step. **[[Isolation]]** —
+  per-dispatch sandboxing and the egress allowlist. **[[Binary-Data]]** —
+  files as content-addressed blob handles between steps and agents.
+- **[[Authoring-Connectors]]** — adding a connector type in-tree (the
+  contract, the executable template, build-tag pattern).
 
-**Workflows**
-- [[Workflows]] — multi-step actions, `background:` hand-off steps, `if:` gates, retry-while-deferred
+## Learning path
 
-**Examples**
-- [[Examples]] — a cookbook of complete `config.yaml` snippets
+Work down this list and you go from zero to the most advanced setup:
+
+1. **Install and first trigger** — [[Installation]], then [[Quickstart]]:
+   a credential-free config, `conductor validate`, and a `manual` run.
+2. **Core concepts** — [[Connectors]] (events vs verbs), [[Workflows]]
+   (triggers, steps, hooks, context scope), [[Verbs]] (options + identity).
+3. **Connect real services** — [[GitHub-App-Setup]] + [[Integration-GitHub]],
+   then [[Integration-Slack]] · [[Integration-Cron]] ·
+   [[Integration-Webhook]] · [[Integration-Sentry]] ·
+   [[Integration-PagerDuty]] · [[Integration-RSS]]; anything else via the
+   `rest`/`graphql` types in [[Configuration]].
+4. **Agents** — [[Runtimes]], [[Agents]] (profiles, checkout, guidance),
+   [[Hand-offs]] (`ask` verbs), and [[Notifications]] (the `conductor.*`
+   lifecycle source).
+5. **Composition** — reusable workflows with inputs/outputs ([[Workflows]]),
+   [[Grouping]], [[Code-Steps]], [[Hosts]], and file splitting
+   (`imports:`, [[Configuration]]).
+6. **State** — `stores:` + the `kv.*`/`sql.*` verbs ([[Configuration]]),
+   [[Memory]], and session affinity ([[Agents]]).
+7. **Hardening** — [[Secrets]] (vaults, OAuth2 logins, unlock), [[Policy]]
+   (quiet hours, rate limits, bots), and dry-run/replay ([[Commands]]).
+8. **Advanced** — agent-driven workflows and `policy.agent_authored`
+   ([[Workflows]] + [[Policy]]), the agent skill ([[Agent-Skill]]),
+   self-update as a workflow ([[Configuration]]), remote fleets over SSH
+   ([[Hosts]]).
+9. **Agent quality** — [[Gates]] on agent output, [[Teams]] for one big
+   task, [[Outcomes]] closing the loop, [[Cost-Accounting]] budgets,
+   [[Isolation]] sandboxing, [[Runs]] (history / `watch` / retry),
+   [[Binary-Data]] artifacts.
+10. **Growing the library** — [[Authoring-Connectors]].
+11. **Coming from the legacy schema** — [[Migration]] (automatic, total,
+    fail-safe).
+
+## Pages
+
+Setup: [[Installation]] · [[Quickstart]] · [[GitHub-App-Setup]] ·
+[[Configuration]] · [[Commands]] · [[Examples]]
+
+The model: [[Connectors]] · [[Workflows]] · [[Verbs]] · [[Code-Steps]] ·
+[[Runtimes]] · [[Agents]] · [[Grouping]] · [[Memory]] · [[Binary-Data]] ·
+[[Agent-Skill]] · [[Policy]] · [[Gates]] · [[Teams]] · [[Outcomes]] ·
+[[Cost-Accounting]] · [[Secrets]] · [[Hosts]] · [[Isolation]]
+
+Connector references: [[Authoring-Connectors]] · [[Integration-GitHub]] ·
+[[Integration-Slack]] · [[Integration-Cron]] · [[Integration-Webhook]] ·
+[[Integration-Sentry]] · [[Integration-PagerDuty]] · [[Integration-RSS]]
+
+Operations: [[Runs]] · [[Notifications]] · [[Hand-offs]] · [[Migration]]
+(the legacy schema still loads and auto-migrates)

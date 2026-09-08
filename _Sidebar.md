@@ -1,29 +1,47 @@
-**Getting started**
-- [[Home]]
-- [[Installation]]
-- [[Configuration]]
-- [[GitHub-App-Setup]]
-- [[Commands]]
+**[[Home]]**
 
-**Integrations**
+Setup
+- [[Installation]]
+- [[Quickstart]]
+- [[GitHub-App-Setup]]
+- [[Configuration]]
+- [[Commands]]
+- [[Examples]]
+
+The model
+- [[Connectors]]
+- [[Workflows]]
+- [[Verbs]]
+- [[Code-Steps]]
+- [[Runtimes]]
+- [[Agents]]
+- [[Grouping]]
+- [[Memory]]
+- [[Binary-Data]]
+- [[Agent-Skill]]
+- [[Policy]]
+- [[Gates]]
+- [[Teams]]
+- [[Outcomes]]
+- [[Cost-Accounting]]
+- [[Secrets]]
+- [[Hosts]]
+- [[Isolation]]
+
+Connector types
+- [[Authoring-Connectors]]
 - [[Integration-GitHub]]
+- [[Integration-Slack]]
 - [[Integration-Cron]]
 - [[Integration-Webhook]]
 - [[Integration-Sentry]]
-- [[Integration-RSS]]
-- [[Integration-Slack]]
 - [[Integration-PagerDuty]]
+- [[Integration-RSS]]
 
-**Runtimes**
-- [[Controllers]]
-- [[Agents]]
-
-**Human-in-the-loop**
+Operations
+- [[Callable-Service]]
+- [[Runs]]
 - [[Hand-offs]]
 - [[Notifications]]
-
-**Workflows**
-- [[Workflows]]
-
-**Examples**
-- [[Examples]]
+- [[Migration]]
+- [[Controllers]] (legacy name → [[Runtimes]])
