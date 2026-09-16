@@ -17,7 +17,7 @@ state file and pruned by age. Signals then resolve them:
 | PR closed, merged | the github connector's `_closed` signal (emitted unconditionally — no trigger config needed) | `merged` (terminal — consumes the engagements) |
 | PR closed, unmerged | same | `closed` (terminal) |
 | a merged PR titled `Revert "…"` whose body carries GitHub's own `Reverts owner/repo#N` back-reference (same repo only) | same | `reverted` for PR N |
-| a configured `failing_checks` trigger fires on an engaged PR | github events | `ci_failed` (non-terminal — the PR lives on) |
+| a configured `failing_checks` trigger fires on an engaged PR | github events | `ci_failed` — **once per head** (per push, so a fail-fast matrix's cancelled-check fan-out counts once), non-terminal (the PR lives on) |
 | a review hand-off resolves | approve / discard on the [[Hand-offs]] channel | `approved` / `rejected` |
 | a gate resolves (§16) | `event: gate` audit rows | pass / escalated rates in the report |
 
@@ -50,10 +50,17 @@ engagement consumed, no workflow rot.
   across restarts; the line is omitted while there is no history.
 
 ```yaml
-agents:
-  fixer:
-    outcome_feedback: true
+x-templates:
+  fixer: &fixer
+    type: agent
+    outcome_feedback: true      # append THIS step's track record to its prompt
+    # outcome_key: reviewers    # …or pool several steps onto one record
 ```
+
+The record is keyed by the step's stable **identity** (or an explicit
+`outcome_key`), not by an agent name — see [[Steps]]. Because the identity
+survives restarts and prompt edits, the feedback still matches a step to its
+own past outcomes.
 
 ## The agent-quality view
 

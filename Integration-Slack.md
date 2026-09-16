@@ -7,7 +7,7 @@ out, and interactive asks.
 ```yaml
 connectors:
   slack-ops:
-    type: slack
+    use: slack
     app_token: ${SLACK_APP_TOKEN}   # xapp-… Socket Mode (needed for events + ask replies)
     bot_token: ${SLACK_BOT_TOKEN}   # xoxb-… posting
     options: { channel: C0123456789 }
@@ -20,7 +20,7 @@ commands), and the relevant event subscriptions.
 
 ## Events (`on: slack-ops.<event>`)
 
-| event | filters | context |
+| event | `filter:` match keys | context |
 |---|---|---|
 | `app_mention` | `channel`, `users` | `slack.channel`, `slack.user`, `slack.text`, `slack.ts`, `slack.thread_ts` |
 | `reaction_added` | `reaction`, `channel`, `users` | + `slack.reaction` |

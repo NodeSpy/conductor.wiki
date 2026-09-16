@@ -6,13 +6,13 @@ no credentials.
 ```yaml
 connectors:
   upstream:
-    type: rss
+    use: rss
     feeds:
       changelog: { url: https://example.com/releases.atom, interval: 30m }
 
 triggers:
   - on: upstream.changelog
-    filters: { match: "(?i)security|breaking" }   # regex over title + summary
+    filter: { match: "(?i)security|breaking" }    # regex over title + summary
     steps:
       - { id: read, type: agent, agent: planner, checkout: none,
           prompt: "Read {{.item.link}} and summarize what affects us." }

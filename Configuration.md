@@ -14,10 +14,12 @@ boot — see [[Migration]] and `config.example.legacy.yaml`.
 
 | key | what | reference |
 |---|---|---|
-| `connectors:` | named service connections: type, credentials, `me:`, default `repos:`, default `options:`, `enabled:`, per-connector `policy:` | [[Connectors]] |
-| `triggers:` | the workflows: `on` / `filters` / `steps` / `hooks` (+ `group`, `policy`, `gate`, `name`, `enabled`, `options`, `repo`, `shadow`) | [[Workflows]], [[Grouping]], [[Gates]] |
-| `runtimes:` | where agents run: `type`/`agent`, `transport`, `bin`, `host`, `isolation`, `default` | [[Runtimes]], [[Isolation]] |
-| `agents:` | named profiles: `provider`, `model`, `thinking`, `mode`, `runtime`, `workspace`, `wait_timeout`, `archive_when_done`, `labels`, `guidance`, `host`, `memory`, `session`, `skill`, `isolation`, `budget`, `outcome_feedback` | [[Agents]], [[Agent-Skill]], [[Isolation]], [[Cost-Accounting]], [[Outcomes]] |
+| `connectors:` | named service connections: `use:` (what implements it), credentials, `network:` (declared egress), `me:`, default `repos:`, default `options:`, `enabled:`, per-connector `policy:`, optional `isolation:` | [[Connectors]], [[Plugins]] |
+| `triggers:` | the workflows: `on` / `filter` / `steps` / `hooks` (+ `group`, `policy`, `gate`, `name`, `enabled`, `options`, `repo`, `shadow`) | [[Workflows]], [[Grouping]], [[Gates]] |
+| `runtimes:` | where agents run: `use:` (what implements it), `agent` (with `use: acp`), `transport`, `bin`, `host`, `isolation`, `default` | [[Runtimes]], [[Isolation]] |
+| `plugin_trust:` | where remote plugins may come from: `allow:` source globs. The official plugin repo is trusted by default; anything else remote needs an entry | [[Plugins]] |
+| `steps:` | named, reusable STEP TEMPLATES (this replaced `agents:`): `name`, `model`, `runtime`, `thinking`, `mode`, `workspace`, `wait_timeout`, `archive_when_done`, `labels`, `guidance`, `host`, `memory`, `session`, `skill`, `isolation`, `outcome_feedback`, `outcome_key` | [[Steps]], [[Agent-Skill]], [[Isolation]], [[Outcomes]] |
+| `models:` | named FLEETS — ranked acceptable-model lists `{ any, required }` a step's `model:` can name | [[Model-Selection]] |
 | `hosts:` | named SSH targets: `host`, `user`, `port`, `key`, `known_hosts`, `cwd`, `env`, `isolation` | [[Hosts]], [[Isolation]] |
 | `stores:` | named data stores — KV (`boltdb`/`redis`/`http`) served by `kv.*`, SQL (`postgres`/`mysql`/`sqlite`) served by `sql.*`; addressed by the required `store:` selector | below |
 | `memory:` | shared agent memory: `store:` (a KV `stores:` entry) \| `dir:` (Markdown files) \| `type: memory` (ephemeral) — served by `memory.*` | [[Memory]] |
@@ -30,7 +32,7 @@ boot — see [[Migration]] and `config.example.legacy.yaml`.
 | `store:` | `state_file`, `audit_log`, `state_ttl`, `max_tracked_prs`, `audit_max_size`, `history_retention`, `history_max_runs` | [[Runs]] |
 | `update:` | `auto`, `interval`, `apply` — self-update; migration runs on the new binary's first boot | |
 | `dry_run:` | stub every dispatch and verb | |
-| `agent_guidance:` | house prompt guidance appended to every agent (per-profile `guidance:` overrides) | [[Agents]] |
+| `agent_guidance:` | house prompt guidance appended to every agent (per-profile `guidance:` overrides) | [[Steps]] |
 | `adopt_open_workspaces:` | route PR feedback to a workspace already on the branch | |
 
 ## The trigger grammar in brief
@@ -38,7 +40,7 @@ boot — see [[Migration]] and `config.example.legacy.yaml`.
 ```yaml
 triggers:
   - on: <connector>.<event>       # what fires it — one source, a list, or `manual`
-    filters: { … }                # whether it fires (event-schema keys, AND-ed)
+    filter: …                     # whether it fires, and where — the one filter key
     group: { key: …, window: 15s }# optional burst batching
     steps: [ … ]                  # agent | command | run: code | uses: verb | workflow: name | team:
     hooks: [ {at: start|done|fail, uses: <conn>.<verb>, options: {…}} ]
@@ -52,17 +54,121 @@ outputs (`{{.<id>.<field>}}`), vault reads (`{{ vault "house" "gh" }}` /
 `contains()`, `exists()`, `default()`, and `coalesce()`; templates may also
 call `default`/`coalesce` (`{{.sev | default "low"}}`). See [[Workflows]].
 
-### Multiple sources, per-source filters, and manual runs
+### `filter:` — the one filter key
+
+`filter:` states in one key whether a trigger fires and which repos it applies
+to. It is the **only** filter key: the older `filters:` block is gone from the
+schema, and a config still carrying it is a load error naming `filter:`. Its
+**YAML shape IS its boolean structure**:
+
+| shape | meaning |
+|---|---|
+| **string** | a condition over the event's facts (the same syntax as a step `if:`) |
+| **map** | its keys **AND**-ed together |
+| **list** | its entries **OR**-ed together |
+
+```yaml
+# string — the full boolean, and the escape hatch
+filter: "!is_draft && !contains(title, 'Release')"
+
+# map — AND of structured keys
+filter: { not_draft: true, author: [dependabot] }
+
+# list — OR of alternatives; nest freely (a list of maps is an OR of ANDs)
+filter:
+  - { author: [dependabot], not_draft: true }    # a ready bot PR …
+  - { label_any: [urgent, security] }            # … OR anything urgent …
+  - "!is_draft && !contains(title, 'Release')"   # … OR the general case
+```
+
+A map may carry the reserved key **`expr:`** — a condition string AND-ed with
+its siblings — and **any** key may take a `not_` prefix to negate it, so a
+denylist needs no separate `exclude:` concept:
+
+```yaml
+filter: { not_draft: true, expr: "!contains(title, 'Release')" }
+filter: { not_branch: [staging, prod], not_label_any: [wip] }
+filter: { not_expr: "contains(title, 'Release')" }
+```
+
+`not_<key>` is the same key negated — nothing a connector declares separately —
+so `comment_author:` / `not_comment_author:` replace what used to be two
+unrelated keys (`from_users` / `ignore_users`). Writing both in one map is
+legal and they AND.
+
+**Repo scope lives in the filter too.** `repo:` / `not_repo:` route a github
+trigger to repositories (globs; default: the connector's `repos:`). They are
+legal on **every** github event, including those that publish no facts, and a
+filter that is nothing but `repo:`/`not_repo:` leaves the event's own default
+behaviour alone — scoping a trigger is not stating an opinion about the event:
+
+```yaml
+filter: { repo: ["org/*"], not_repo: [org/legacy] }        # routing only
+filter: { repo: ["org/*"], not_draft: true }               # routing + predicate
+```
+
+**Facts are per connector.** github publishes `head_branch`, `base_branch`,
+`title`, `labels`, `is_draft`, `author` and, where the event has them,
+`merge_state`, `review_decision`, `non_author_approval`, `threads_resolved`,
+`sole_assignee`, `comment_author`, `comment_body`, `reviewer`, `author_is_bot`.
+Five github events publish predicate facts (`review_requested`,
+`changes_requested`, `new_comment`, `issue_matched`, `merge_ready`); the rest
+take routing only. `conductor validate` checks every fact and key a `filter:`
+names against the event that will evaluate it, so a typo is a load error rather
+than a filter that quietly never matches — `conductor schema gh` lists what each
+event publishes.
+
+The github match keys: `repo`, `branch`, `base_branch`, `title`, `label_any`,
+`label_all`, `require_label`, `author`, `comment_author`, `author_bot`,
+`draft`, `sole_assignee`, `merge_state`, `review_decision`,
+`non_author_approval`, `threads_resolved` — each also legal as `not_<key>`.
+A few former `filters:` keys are NOT predicates over the event and live in
+`options:` instead: `ignore_checks` (failing_checks), `reviewer`
+(review_requested), `assignee` (issue_matched), `include_prereleases`
+(release).
+
+**Why one key.** The retired `filters:` block mixed three inconsistent
+combination rules for the same idea: `exclude:` was an OR denylist, `gates:` an
+AND of requirements, and each match key baked in its own rule. You could not
+say "skip a review only when it is a release PR **and** on a release branch"
+without reverse-engineering which block ORed and which ANDed — and
+`exclude.title` is a case-insensitive **substring**, so `['Release ']` also
+skipped a PR titled "changelog: publish each **release** entry…". With
+`filter:` you write the sentence:
+
+```yaml
+filter: "!is_draft && !( (head_branch == 'staging' || head_branch == 'prod') && contains(title, 'Release ') )"
+```
+
+Prefer `startswith(title, 'Release ')` to the substring `title:` match key when
+you mean a prefix.
+
+**Migrating from `filters:`.** `conductor config migrate` rewrites a legacy
+config; by hand, the mapping is `repos`→`repo`, `exclude_repos`→`not_repo`,
+`exclude: {branches, labels, title}`→`not_branch`/`not_label_any`/`not_title`,
+`gates: {not_draft: true}`→`not_draft: true`, `labels_any`→`label_any`,
+`labels_all`→`label_all`, `authors`→`author`, `from_users`→`comment_author`,
+`ignore_users`→`not_comment_author`, and `ignore_checks`/`reviewer`/`assignee`/
+`include_prereleases` into `options:`. A gate that was set to `false` (waived)
+is simply a conjunct you do not write.
+
+One thing to know when migrating a `merge_ready` trigger: its five gates
+(`not_draft`, `merge_state`, `review_decision`, `non_author_approval`,
+`threads_resolved`) are enforced **by default**, and a `filter:` that states any
+predicate replaces that default. A routing-only `filter: {repo: […]}` leaves it
+in place; anything more, and spell the gates you still want.
+
+### Multiple sources, per-source filter, and manual runs
 
 `on:` takes one event **or a list** — a trigger fans in from several sources
 into the same `steps:`. Each list item is a bare `conn.event`, or a one-key
 map `conn.event: { … }` whose value is a per-source block scoped to events
-from that source. The block takes `filters:`, `policy:`, and `hooks:` —
-nothing else (`steps:` stay trigger-level, shared):
+from that source. The block takes `filter:`, `policy:`, and `hooks:` — nothing
+else (`steps:` stay trigger-level, shared):
 
 ```yaml
 connectors:
-  timer: { type: cron, schedules: { nightly: { cron: "0 2 * * *" } } }
+  timer: { use: cron, schedules: { nightly: { cron: "0 2 * * *" } } }
 
 triggers:
   - name: clone-invoice              # names the trigger (required for `conductor run`)
@@ -70,7 +176,7 @@ triggers:
       - timer.nightly                # a cron schedule — no filter
       - manual                       # `conductor run clone-invoice`
       - gh.issue_matched:              # a per-source block
-          filters: { labels_any: [billing] }
+          filter: { label_any: [billing] }
           policy:  { reply_to_bots: off }
           hooks:
             - { at: start, uses: gh.react, options: { emoji: eyes } }
@@ -79,11 +185,12 @@ triggers:
           with: { contact_id: '{{ .issue.number | default .inputs.contact_id }}' } }
 ```
 
-- **Per-source `filters:`** validate against **that** source's schema only —
-  no lowest-common-denominator restriction across sources. An optional
-  top-level `filters:` is a shared base applied to every listed source, so
-  each of its keys must be one every source accepts (the intersection); a
-  per-source key **overrides** the base for that source.
+- **Per-source `filter:`** validates against **that** source's facts only —
+  no lowest-common-denominator restriction across sources. It **replaces** the
+  trigger's shared `filter:` outright rather than merging: the shape is the
+  boolean structure, so there is nothing coherent to merge key-by-key. An
+  optional top-level `filter:` is a shared base applied to every listed source,
+  so every key it names must be one every source accepts (the intersection).
 - **Per-source `policy:`** is the innermost policy scope: per-source →
   trigger → connector → global, most specific wins.
 - **Per-source `hooks:`** append after the trigger's shared `hooks:` (shared
@@ -105,9 +212,28 @@ triggers:
 
   CLI values land in the trigger context — under `{{.inputs.*}}` and as
   top-level keys — and flow to workflow `inputs:` via `with:`. `--input k=v`
-  entries are strings and overlay `--json`. `manual` accepts no `filters:`.
+  entries are strings and overlay `--json`. `manual` accepts no `filter:`.
 - **`name:`** is optional for ordinary triggers, **required and unique** for
   any trigger reachable by `conductor run` (a load error otherwise).
+
+### Sharing config across triggers (`extends:` / `abstract:`)
+
+Near-identical triggers (the same `steps:`/`filter:` repeated per repo or org) can share a base.
+A trigger `extends: <name>` inherits another trigger's config — `options:` deep-merge,
+`filter:`/`steps:`/`hooks:` replace when set, `policy:`/`gate:` fill if unset. A base marked
+`abstract: true` never fires and is stripped after resolution, so it needs no `on:`:
+
+```yaml
+triggers:
+  - name: review-base
+    abstract: true
+    steps:
+      - { id: r, type: agent, agent: reviewer, prompt: "Review {{.repo}}#{{.pr}}." }
+  - { on: gh.review_requested, extends: review-base, filter: { repo: [org/api] } }
+  - { on: gh.review_requested, extends: review-base, filter: { repo: [org/web] } }
+```
+
+Full semantics (chains, cycles, the merge rules, and layered guidance) are in [[Reuse]].
 
 ## Bot-authored comments (github)
 
@@ -115,7 +241,7 @@ The github comment/review events (`new_comment`, `changes_requested`)
 publish `author` and `author_is_bot` in their context — true when the
 webhook's actor account type is `Bot` or the login ends in `[bot]`
 (dependabot[bot], cursor[bot]). The matching `author_bot` filter gates a
-trigger on it: `filters: { author_bot: false }` fires only for humans,
+trigger on it: `filter: { author_bot: false }` fires only for humans,
 `true` only for bots, absent for either.
 
 `policy.reply_to_bots` (github connector `policy:`, trigger-overridable,
@@ -142,7 +268,7 @@ and rate-limited like any other verb.
 ```yaml
 connectors:
   xero:
-    type: rest
+    use: rest
     base_url: https://api.xero.com/api.xro/2.0
     auth: { … }                        # shared auth block, below
     headers: { Accept: application/json }   # defaults, templated
@@ -194,7 +320,7 @@ raw `{{.item}}` are published to the trigger scope.
 ```yaml
 connectors:
   shop:
-    type: graphql
+    use: graphql
     endpoint: https://myshop.myshopify.com/admin/api/2025-01/graphql.json
     auth: { type: header, name: X-Shopify-Access-Token, value: '{{ vault "house" "shopify-token" }}' }
     verbs:
@@ -281,222 +407,24 @@ mutation posts it back — three steps, no custom Go.
 
 ## Stores (`stores:`) and the data verbs
 
-`stores:` is a named map (like `hosts:`/`agents:`) of data stores in two
-families: **KV** types (`boltdb`/`redis`/`http`) served by the `kv.*` verbs,
-and **SQL** types (`postgres`/`mysql`/`sqlite`) served by `sql.query` /
-`sql.exec`. Every store is explicit — nothing is implicit and there is no
-default: a data verb reaches a store only through its required `store:`
-selector, and a config with no `stores:` section has no stores. The selector
-is family-checked at load: a `kv.*` verb on a SQL store, or a `sql.*` verb
-on a KV store, fails `conductor validate` naming the store and its type.
+`stores:` is a named map of durable data stores in two families — **KV**
+(`boltdb`/`redis`/`http`, served by the `kv.*` verbs) and **SQL**
+(`postgres`/`mysql`/`sqlite`, served by `sql.query`/`sql.exec`). Every store is
+explicit: a data verb reaches one only through its required `store:` selector,
+family-checked at load.
 
 ```yaml
 stores:
-  scratch:   { type: boltdb }                       # file <data dir>/scratch.db
-  archive:   { type: boltdb, path: /mnt/big/archive.db }
-  cache:     { type: redis,  url: "redis://10.0.0.5:6379/0", password: '{{ vault "house" "redis_pw" }}' }
-  shared:    { type: http,   base_url: https://kv.example.com/kv, auth: { type: bearer, token: '{{ vault "house" "kv" }}' } }
+  state:     { type: boltdb }                       # file <data dir>/state.db
+  cache:     { type: redis,  url: "redis://10.0.0.5:6379/0" }
   analytics: { type: postgres, url: "postgres://conductor@db/analytics", password: '{{ vault "house" "pg" }}' }
-  billing:   { type: mysql,    dsn: "conductor:@tcp(db:3306)/billing", password: '{{ vault "house" "mysql" }}' }
-  local:     { type: sqlite }                       # file <data dir>/local.sqlite
 ```
 
-SQL stores additionally take `code_access: none | read | write` gating what
-in-process code steps may do through `ctx.sql` — query-only by default,
-`write` opts a store into exec from code, `none` cuts code steps off. The
-`sql.*` workflow verbs are not gated. sqlite stores refuse
-`ATTACH`/`DETACH`/`PRAGMA`/`VACUUM` for every caller (they reach the host
-filesystem/engine, not your schema).
+Full reference — every backend type, the `kv.*`/`sql.*` verb tables, namespaces,
+atomicity, TTL, the http store protocol, `code_access`, and worked examples — is
+in **[[Stores]]**. Reaching stores from `run:` code (`ctx.store`/`ctx.sql`) is in
+[[Code-Steps]].
 
-Every KV backend implements one `KVBackend` interface with identical
-semantics; a `stores:` entry that names an unknown type, misses its
-connection fields, or (boltdb/sqlite) can't open its file is a **load error
-naming the store**. A backend that can't serve an op is capability-checked
-rather than silently degrading. Native hosted-KV SDKs (firestore, dynamodb)
-are the documented extension point: implement `KVBackend`, add a
-store-builder entry.
-
-| type | connection | notes |
-|---|---|---|
-| `boltdb` | `path?` | one file per store: `path:`, else `<data dir>/<store-name>.db` (beside the state file). Pure Go, ACID, fsync on commit — committed state survives a crash and the daemon's auto-update restart |
-| `redis` | `url` (`redis://host:port/db`), `password?` (secret schemes) | native ops (`SET`/`GET`/`SETNX`, `RPUSH`, `LPOP`/`RPOP`, `LRANGE`, `LREM`, `PEXPIRE` for ttl); multi-step read-modify-writes are Lua scripts (merge: `WATCH`/`MULTI`), keeping single-transaction atomicity |
-| `http` | `base_url`, `auth?` (the REST connector's block: bearer/basic/header/oauth2) | a generic REST shim — protocol below; **the remote shim owns atomicity for read-modify-write ops** |
-
-### Verbs (`uses: kv.*`)
-
-`store:` is required on every verb and must be a **literal** name of a
-defined store — a missing, templated, or undefined `store:` fails
-`conductor validate`, not the run.
-
-| verb | options (beyond `store`) | output |
-|---|---|---|
-| `kv.get` | `key`, `namespace?`, `default?` | `{ value, found }` (found=false → value is `default`, else null) |
-| `kv.set` | `key`, `value`, `namespace?`, `ttl?` | `{}` |
-| `kv.setnx` | `key`, `value`, `namespace?`, `ttl?` | `{ value, created }` — set only if absent; created=false returns the existing value |
-| `kv.merge` | `key`, `value` (object), `namespace?` | `{ value }` — shallow-merge into the object at key (upsert) |
-| `kv.delete` | `key`, `namespace?` | `{}` |
-| `kv.incr` | `key`, `by?` (default 1), `namespace?` | `{ value }` |
-| `kv.append` | `key`, `item \| items`, `unique?`, `namespace?` | `{ value, len }` — append to the list at key (created as `[]`); `unique` skips present values |
-| `kv.remove` | `key`, `item \| items`, `namespace?` | `{ value, len }` — remove all occurrences (absent = no-op) |
-| `kv.contains` | `key`, `item`, `namespace?` | `{ contains }` (false when absent) |
-| `kv.first` / `kv.last` | `key`, `namespace?` | `{ value, found }` |
-| `kv.index` | `key`, `index`, `namespace?` | `{ value, found }` — negative counts from the end; out of range → found=false |
-| `kv.slice` | `key`, `start?`, `end?` (exclusive), `namespace?` | `{ value, len }` — Python-style, negatives allowed, bounds clamp |
-| `kv.len` | `key`, `namespace?` | `{ len }` (0 when absent) |
-| `kv.pop` | `key`, `from?` (front\|back, default back), `namespace?` | `{ value, found, len }` — remove and return an end element; empty/absent → found=false, no error |
-| `kv.list` | `namespace?`, `prefix?` | `{ keys, entries }` |
-
-- **Namespaces** isolate keyspaces (boltdb buckets / redis key prefixes),
-  auto-created on write; `namespace:` defaults to `default`. Values are
-  JSON — any serializable value round-trips.
-- **Atomicity.** Every read-modify-write verb — `incr`, `setnx`, `merge`,
-  `append`, `remove`, `pop` — is one backend transaction, so concurrent and
-  grouped steps hitting the same key stay correct (parallel pops each take a
-  distinct element). `first`/`last`/`index`/`slice`/`len`/`contains` are
-  read-only.
-- **TTL.** `ttl:` on `set`/`setnx` expires the key: an expired key reads as
-  absent and is skipped by `list` (boltdb sweeps in the background; redis
-  expiry is native). Mutating a live entry keeps its expiry.
-- **Type errors** are step errors naming the key and the actual type
-  (`merge` on a non-object; the list verbs on a non-list).
-
-### Three access paths
-
-1. **Verbs** — `uses: kv.*` in steps and hooks (the table above), audited
-   like any verb call.
-2. **Templates** — read-only, store first:
-   `{{ kv "cache" "runs" (print .pr) | default 0 }}` and
-   `{{ kvContains "cache" "pd" "seen" .incident.id }}`. The template surface
-   never mutates.
-3. **`ctx.store("<name>")` in `run:` code** — the in-process engines resolve
-   a defined store to a handle with the full method set
-   (`get/set/setnx/merge/delete/incr/append/remove/contains/list/first/
-   last/index/slice/len/pop`, namespace first, absent reads null/nil):
-   `ctx.store("cache").get(ns, key)` in **js** and **lua**, a top-level
-   `store("cache")` builtin in **risor**, and `import "conductor/store"` +
-   `store.Use("cache")` returning a typed handle in **go-embed**.
-   Host-interpreter steps (`run: sh/node/python/…`) run in a separate
-   process — use the `kv.*` verbs from those.
-
-```yaml
-- run: js
-  code: |
-    const kv = ctx.store("cache");
-    const key = "last-invoice-" + ctx.inputs.contact_id;
-    const prev = kv.get("billing", key);
-    kv.set("billing", key, ctx.recent.invoices[0].InvoiceID);
-    return { first_time: !prev };
-```
-
-### The http store protocol
-
-An `http` store POSTs every operation to `base_url` as one JSON object and
-reads the verb's result object back:
-
-```
-POST <base_url>
-{ "op": "get|set|setnx|merge|delete|incr|append|remove|contains|
-         first|last|index|slice|len|pop|list",
-  "namespace": "…", "key": "…",
-  "value": …,                      set/setnx (any JSON), merge (object)
-  "items": […], "item": …,         append/remove; contains
-  "unique": bool, "by": int,       append; incr
-  "ttl_ms": int,                   set/setnx
-  "index": int,                    index
-  "start": int, "end": int, "end_set": bool,   slice
-  "front": bool,                   pop
-  "prefix": "…" }                  list
-
-200 → the verb's result JSON ({value, found}, {value, created},
-      {value, len}, {contains}, {len}, {value, found, len}, {keys, entries})
-non-2xx → the op fails; the body's {"error": "…"} becomes the message
-```
-
-Conductor sends exactly one request per operation and never composes
-multi-request transactions — **the shim must apply each read-modify-write op
-transactionally on its side** to keep the atomicity contract.
-
-### Worked example — act once per incident id, durably across runs
-
-```yaml
-stores:
-  state: { type: boltdb }
-triggers:
-  - name: new-incidents
-    on: [ pd.incident ]
-    steps:
-      - { id: gate, uses: kv.get, options: { store: state, namespace: pagerduty, key: last-seen, default: "" } }
-      - if: "{{ .incident.id }} != {{ .gate.value }}"
-        uses: slack-ops.post
-        options: { channel: "#outages", text: "New incident {{ .incident.id }}" }
-      - { uses: kv.set, options: { store: state, namespace: pagerduty, key: last-seen, value: "{{ .incident.id }}" } }
-```
-
-### SQL stores and the `sql.*` verbs
-
-SQL store types run statements against your existing schema — conductor does
-not create tables or manage migrations. The drivers are pure Go (pgx,
-go-sql-driver/mysql, modernc.org/sqlite), keeping the static-binary
-invariant.
-
-| type | connection | notes |
-|---|---|---|
-| `postgres` | `url` (`postgres://user@host/db`), `password?` (secret schemes; overrides the URL's) | pgx; URL validated at load, dialed lazily; placeholders `$1`, `$2`, … |
-| `mysql` | `dsn` (`user:pass@tcp(host:3306)/db`), `password?` | DSN validated at load, dialed lazily; placeholders `?` |
-| `sqlite` | `path?` | one file per store: `path:`, else `<data dir>/<store-name>.sqlite`; `:memory:` works; opened at load like boltdb; placeholders `?` |
-
-Two verbs; `store:` is required and must name a SQL-type store:
-
-| verb | options | output |
-|---|---|---|
-| `sql.query` | `store`, `sql`, `args?` | `{ rows, count }` — `rows` is one `{column: value}` object per row |
-| `sql.exec` | `store`, `sql`, `args?` | `{ rows_affected, last_insert_id? }` — `last_insert_id` is absent on postgres (use `RETURNING` with `sql.query`) |
-
-**Parameterized, never interpolated.** The `sql:` text is fixed config;
-event data goes in `args:`, which bind to the driver's placeholders in
-order. A value containing quotes or `'; DROP TABLE …; --` is stored and
-returned as that literal string — it is never parsed as SQL. Query results
-are JSON-shaped: byte columns decode to strings, timestamps to RFC 3339,
-`NULL` to null.
-
-```yaml
-stores:
-  analytics: { type: postgres, url: "postgres://conductor@db/analytics", password: '{{ vault "house" "pg" }}' }
-triggers:
-  - name: record-incidents
-    on: [ pd.incident ]
-    steps:
-      - id: record
-        uses: sql.exec
-        options:
-          store: analytics
-          sql: "INSERT INTO incidents (id, urgency, title) VALUES ($1, $2, $3)"
-          args: [ "{{.incident.id}}", "{{.incident.urgency}}", "{{.title}}" ]
-      - id: recent
-        uses: sql.query
-        options:
-          store: analytics
-          sql: "SELECT id, title FROM incidents WHERE urgency = $1 ORDER BY created_at DESC LIMIT 5"
-          args: [ high ]
-      - uses: slack-ops.post
-        options: { channel: "#outages", text: "{{.recent.count}} recent high-urgency incidents" }
-```
-
-**From `run:` code** — `ctx.sql("<name>")` resolves a defined SQL store to a
-handle with `query(sql, args?)` (returns the row list) and `exec(sql,
-args?)` (returns `{rows_affected, last_insert_id?}`): `ctx.sql("analytics")`
-in **js** and **lua**, a top-level `sql("analytics")` builtin in **risor**,
-and `import "conductor/sql"` + `sql.Use("analytics")` in **go-embed**.
-Host-interpreter steps use the `sql.*` verbs.
-
-```yaml
-- run: js
-  code: |
-    const db = ctx.sql("analytics");
-    db.exec("INSERT INTO events (kind, body) VALUES ($1, $2)", ["comment", ctx.comment.body]);
-    const rows = db.query("SELECT COUNT(*) AS n FROM events WHERE kind = $1", ["comment"]);
-    return { total: rows[0].n };
-```
 
 ## Agent memory (`memory:`)
 
@@ -524,15 +452,15 @@ the write paths: [[Memory]].
 
 ## Session affinity (an agent's `session:`)
 
-An `agents:` profile may carry a `session:` block — session affinity. The
-agent's dispatches bind one live session per rendered key, shared across
-every trigger using that agent: a comment, a check failure, and a
+A `session:` block — on a **runtime** (the overall pool) or on a **step**
+(its own) — is session affinity. Dispatches bind one live session per
+`(runtime, model, rendered key)`, so a comment, a check failure, and a
 review-change on the same PR all reach the SAME agent as follow-up prompts
 with full prior context.
 
 ```yaml
-agents:
-  reviewer:
+x-templates:
+  reviewer: &reviewer
     provider: claude
     session:
       key: "{{.repo}}#{{.pr}}"
@@ -546,7 +474,7 @@ map persists in conductor's own state and resumes across restarts/
 auto-updates, and sessions evict on idle/age/end_on. Needs a
 session-persistent runtime (paseo/ACP); one-shot runtimes stay
 fresh-per-event and lean on [[Memory]]. Full behavior and the worked
-one-agent-per-PR example: [[Agents]].
+one-agent-per-PR example: [[Steps]].
 
 ## Agent-driven workflows (`workflow.*`, `policy.agent_authored`)
 
@@ -631,7 +559,7 @@ workflow step ref.
 ```yaml
 connectors:
   imports: [conf.d/connectors/*.yaml]        # entries from these files join the section
-  gh: { type: github, … }                    # inline entries mix in
+  gh: { use: github, … }                    # inline entries mix in
   pd: { import: ./conf.d/pagerduty.yaml }    # a named entry's BODY from its own file
 workflows:
   imports: [workflows/*.yaml]
@@ -670,7 +598,7 @@ backup.
   misplaced `approve:`) fails the load naming the key and line, instead of
   silently not applying. Type-specific connection/store bodies keep their
   own builder-side validation.
-- `conductor validate` (and boot) resolve every `on:` kind, `filters:` key,
+- `conductor validate` (and boot) resolve every `on:` kind, `filter:` key,
   `uses:` verb, option map, workflow input/output, and `{{…}}`/`if:`
   reference against the connectors' published schemas AND the scope at that
   position. A config that validates cannot reference a value that will not

@@ -12,10 +12,16 @@ Setup
 The model
 - [[Connectors]]
 - [[Workflows]]
+- [[Reuse]]
+- [[Settings-and-Templating]]
+- [[Packs]]
 - [[Verbs]]
 - [[Code-Steps]]
+- [[Stores]]
 - [[Runtimes]]
-- [[Agents]]
+- [[Model-Selection]]
+- [[Model-Discovery]]
+- [[Steps]]
 - [[Grouping]]
 - [[Memory]]
 - [[Binary-Data]]
@@ -28,6 +34,7 @@ The model
 - [[Secrets]]
 - [[Hosts]]
 - [[Isolation]]
+- [[Trust-and-Isolation]]
 
 Connector types
 - [[Authoring-Connectors]]
