@@ -12,8 +12,8 @@ connectors:
       smee_url: ${GH_SMEE_URL}             # and/or listen: + path:
       secret: ${GH_WEBHOOK_SECRET}
       verify_signature: true               # default true
-    sweep: { enabled: true, repos: ["your-org/*"] }
-    me: { logins: [your-login] }           # defines "you"
+    sweep: { repos: ["your-org/*"] }        # optional — on by default, all installed repos; see Sweep below
+    # me: { logins: [your-login] }         # optional — auto-discovered from your write identity; set to override
     repos: ["your-org/*"]                  # default trigger scope
     identity: { read_token: app, write_token: gh_auth, commit_author: self }
     project_map: { Org/Repo: paseo/project }
@@ -62,6 +62,46 @@ works**: events arrive via a plain webhook (+ `webhook.secret`) or the sweep
 (explicit repos — glob expansion is an App endpoint), and reads use the PAT /
 gh token. Writes are always you (`identity.write_token`: `gh_auth` default or
 a literal) unless a verb sets `as: bot` — which requires App credentials.
+
+**`me:` (who "you" are — your PRs, your reviews, your own comments to ignore) is
+auto-discovered** and optional. Your write credential *is* you, so at startup
+conductor calls `GET /user` on it and takes that login as `me`. Set `me.logins`
+only to override — several accounts, or a write credential that isn't the human
+you want tracked. If the whoami can't run (no `gh`, offline), it logs a hint and
+leaves `me` unset rather than failing.
+
+## Sweep (catch-up polling)
+
+The **sweep** polls GitHub for state your webhooks might have missed — a PR that
+went unmergeable, a review request, unresolved threads — and emits the same
+events a webhook would, through the same trigger `filter:`. **It is on by
+default and every field is optional**: an omitted `sweep:` block still sweeps.
+
+```yaml
+sweep:
+  enabled: true            # default true — set false to turn polling off
+  repos: [your-org/*]      # OPTIONAL: narrow to these; omit → all installed repos
+  min_interval: 2m         # default 2m
+  interval: 1h             # default 1h
+```
+
+- **Scope — omit `repos:` and the sweep covers every repo the App is installed
+  on** (it enumerates the App's installations). Set `repos:` (exact names or
+  `owner/*` globs) to narrow it. The App installation is already your event
+  boundary — webhooks arrive for exactly these repos — so a broad sweep ingests
+  nothing new; what conductor *acts* on is still gated by each trigger's
+  `filter:`. (App-less/token mode can't enumerate installations, so there list
+  `repos:` explicitly.)
+- **Cadence depends on whether a webhook is configured**, chosen automatically:
+  - **With a webhook** (`smee_url`/`listen`) the sweep is catch-up, so it runs
+    on an **adaptive** cadence — tight after startup or a reconnect
+    (`min_interval`, 2m), backing off ×2 toward the ceiling (`interval`, 1h)
+    while quiet.
+  - **Without a webhook** the sweep *is* your event source, so it runs on a
+    **fixed** cadence at `min_interval` (2m) — no backoff, so events are never
+    left unseen for up to an `interval`. This is what makes a webhook-less
+    conductor work out of the box.
+- A `sweep` verb (`conductor sweep --now`) triggers an immediate pass.
 
 ## Events (`on: gh.<event>`)
 
@@ -123,6 +163,7 @@ keeps their dedup state separate).
 | `rerun_run` | `repo`*, `run_id`*, `failed_only`, `as` | `ok` |
 | `cancel_run` | `repo`*, `run_id`*, `as` | `ok` |
 | `list_runs` | `repo`*, `branch`, `status`, `per_page`, `all`, `as` | `runs` — recent workflow runs |
+| `get_run` | `repo`*, `run_id`*, `as` | `run_id`, `name`, `status`, `conclusion`, `head_branch`, `head_sha`, `url` — one workflow run by id (poll it from a `wait_for:` step) |
 | `checks` | `repo`*, `ref`*, `as` | `checks` — check-run status for a ref |
 | `create_release` | `repo`*, `tag`*, `target`, `name`, `body`, `draft`, `prerelease`, `as` | `id`, `url`, `upload_url` |
 | `upload_asset` | `repo`*, `release_id`*, `name`*, `content`/`path`, `content_type`, `as` | `id`, `url` |
